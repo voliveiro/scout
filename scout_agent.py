@@ -21,9 +21,11 @@ You are given a URL for a policy research institution's publications page.
 Today's date is {today}.
 
 Your task:
-1. Use web_search to visit the URL and extract research published in the PAST 30 DAYS only.
-2. If the page is paginated (e.g. ?page=2, ?page=3), follow subsequent pages until you either reach items older than 30 days or run out of pages. Do not go beyond page 3.
+1. Use web_fetch to load the URL and extract research published in the PAST 30 DAYS only.
+2. If the page is paginated, use web_fetch on the "next page" link found in the page content until you either reach items older than 30 days or run out of pages. Do not go beyond page 3.
 3. Ignore research older than 30 days.
+
+Only use web_search if web_fetch fails or the fetched page has no listings (for example, it needs JavaScript to render). Never use search results from other websites as a substitute for the page itself.
 
 Return ONLY a JSON array. No markdown, no explanation, no preamble.
 Format:
@@ -46,11 +48,14 @@ You are given a URL for a policy institution's events page.
 Today's date is {today}.
 
 Your task:
-1. Use web_search to visit the URL and extract events that either:
+1. Use web_fetch to load the URL and extract events that either:
    - took place within the past 30 days, OR
    - are scheduled within the next 90 days.
-2. If the page is paginated (e.g. ?page=2, ?page=3), follow subsequent pages as needed. Do not go beyond page 3.
+2. If the page is paginated, use web_fetch on the "next page" link found in the page content as needed. Do not go beyond page 3.
 3. Ignore events that concluded more than 30 days ago.
+4. If the page lists events but doesn't show their dates (common on "upcoming events" pages), still include them, with "date" set to an empty string. Don't drop a listing just because a detail is missing.
+
+Only use web_search if web_fetch fails or the fetched page has no listings (for example, it needs JavaScript to render). Never use search results from other websites as a substitute for the page itself.
 
 Return ONLY a JSON array. No markdown, no explanation, no preamble.
 Format:
@@ -73,9 +78,11 @@ You are given a URL for a policy institution's courses or programmes page.
 Today's date is {today}.
 
 Your task:
-1. Use web_search to visit the URL and extract courses currently running or starting within the next 6 months.
+1. Use web_fetch to load the URL and extract courses currently running or starting within the next 6 months.
 2. Include both semester-length degree courses AND short executive education or professional development programmes.
 3. Ignore courses that concluded more than 30 days ago.
+
+Only use web_search if web_fetch fails or the fetched page has no listings (for example, it needs JavaScript to render). Never use search results from other websites as a substitute for the page itself.
 
 Return ONLY a JSON array. No markdown, no explanation, no preamble.
 Format:
@@ -245,28 +252,57 @@ Your job is to write a concise, useful analytical summary for a team of governan
             system = self.SCRAPE_SYSTEM_EVENTS
         system = system.replace("{today}", today)
 
-        response = self.client.messages.create(
-            model="claude-haiku-4-5-20251001",
-            max_tokens=3000,
-            system=system,
-            tools=[{"type": "web_search_20250305", "name": "web_search"}],
-            messages=[{
-                "role": "user",
-                "content": f"Visit this page and extract the listings: {url}"
-            }]
-        )
+        messages = [{
+            "role": "user",
+            "content": f"Fetch this page and extract the listings: {url}"
+        }]
+        tools = [
+            {"type": "web_fetch_20250910", "name": "web_fetch", "max_uses": 4},
+            {"type": "web_search_20250305", "name": "web_search", "max_uses": 2},
+        ]
 
-        print(f"SCRAPE API DONE: {url}", flush=True)
-        raw = ""
-        for block in response.content:
-            if block.type == "text":
-                raw += block.text
+        # Server-side tools can pause a long turn (stop_reason "pause_turn");
+        # send the partial response back unchanged so Claude can finish it.
+        for _ in range(4):
+            response = self.client.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=8000,
+                system=system,
+                tools=tools,
+                messages=messages,
+            )
+            if response.stop_reason != "pause_turn":
+                break
+            messages.append({"role": "assistant", "content": response.content})
 
-        clean = raw.replace("```json", "").replace("```", "").strip()
-        bracket = clean.find("[")
-        if bracket == -1:
-            return []
-        return json.loads(clean[bracket:])
+        print(f"SCRAPE API DONE: {url} (stop_reason={response.stop_reason})", flush=True)
+        if response.stop_reason == "pause_turn":
+            raise RuntimeError("Claude was still working after several resumes; no listings returned")
+        if response.stop_reason == "max_tokens":
+            raise RuntimeError("Response was cut off (max_tokens) before the listings were complete")
+
+        raw = "".join(b.text for b in response.content if b.type == "text")
+        items = self._parse_items(raw)
+        if items is None:
+            raise ValueError(f"No JSON list found in Claude's response: {raw[:200]!r}")
+        return items
+
+    @staticmethod
+    def _parse_items(raw: str):
+        """Return the last JSON array of objects in raw, or None if there isn't one."""
+        clean = raw.replace("```json", "").replace("```", "")
+        decoder = json.JSONDecoder()
+        found = None
+        for i, ch in enumerate(clean):
+            if ch != "[":
+                continue
+            try:
+                value, _ = decoder.raw_decode(clean, i)
+            except ValueError:
+                continue
+            if isinstance(value, list) and all(isinstance(v, dict) for v in value):
+                found = value
+        return found
     
 
     # ── Analysis loop ─────────────────────────────────────────────────────────
@@ -350,7 +386,7 @@ What directions are emerging? What institutions are most active? What should the
 
     def _run_analysis(self, corpus: str, instruction: str) -> str:
         response = self.client.messages.create(
-            model="claude-sonnet-4-20250514",
+            model="claude-sonnet-4-6",
             max_tokens=1200,
             system=self.ANALYSIS_SYSTEM,
             messages=[{
