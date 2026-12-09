@@ -1,4 +1,3 @@
-cat > .gitignore << 'EOF'
 # === SECRETS — never commit these ===
 .env
 
@@ -32,4 +31,3 @@ Thumbs.db
 
 # === BACKUPS ===
 templates/*.bak
-EOF
